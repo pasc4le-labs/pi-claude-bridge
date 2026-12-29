@@ -5,10 +5,8 @@
  * module has no such export, loading this extension fails outright — "Export
  * named 'X' not found in module …". oh-my-pi (omp) loads pi extensions by
  * aliasing `@earendil-works/pi-*` onto its own bundled packages through a
- * legacy shim, and that shim is missing two symbols upstream pi exports:
- * `formatSkillsForPrompt` (skills prompt rendering) and `keyHint` (the TUI
- * keybinding hint). Under a named import that is a fatal load error before a
- * single line of this extension runs, which is exactly what omp reports.
+ * legacy shim, which lags upstream pi and omits symbols pi ships (and has no
+ * `pi-ai/compat` subpath).
  *
  * Reading `namespace.symbol` defers the miss to the call that needs it. Each
  * symbol here therefore resolves in order — host pi, host-renamed equivalent,
@@ -22,12 +20,19 @@
 
 import * as piAi from "@earendil-works/pi-ai";
 import * as piCodingAgent from "@earendil-works/pi-coding-agent";
-import * as piTui from "@earendil-works/pi-tui";
-import type { Skill } from "@earendil-works/pi-coding-agent";
-import type { Context } from "@earendil-works/pi-ai";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import type {
+	Context,
+	Model,
+	ToolCallArgumentsStream as HostToolCallArgumentsStream,
+	calculateCost as hostCalculateCost,
+	createAssistantMessageEventStream as hostCreateStream,
+} from "@earendil-works/pi-ai";
+import type { isToolCallEventType as hostIsToolCallEventType } from "@earendil-works/pi-coding-agent";
 // Type-only, so it is erased before any host resolves modules: nothing needs
 // the `pi-ai/compat` subpath at runtime just because we type against it.
-import type { getModels as hostGetModelsType } from "@earendil-works/pi-ai/compat";
+import type { getModels as hostGetModelsType, registerApiProvider as hostRegisterApiProviderType } from "@earendil-works/pi-ai/compat";
 
 /** A host module seen as a bag of maybe-present members. */
 type HostModule = Record<string, unknown>;
@@ -35,13 +40,11 @@ type HostModule = Record<string, unknown>;
 export interface HostModules {
 	ai: HostModule;
 	codingAgent: HostModule;
-	tui: HostModule;
 }
 
 const host: HostModules = {
 	ai: piAi,
 	codingAgent: piCodingAgent,
-	tui: piTui,
 };
 
 /** Replace the host modules. Tests only: production reads the real imports. */
@@ -55,89 +58,53 @@ function hostFn(module: HostModule, name: string): ((...args: never[]) => unknow
 	return typeof value === "function" ? (value as (...args: never[]) => unknown) : undefined;
 }
 
-// --- Skills prompt ---------------------------------------------------------
-
-/** XML-escape, as upstream's formatter does: names, descriptions and paths all
- *  land inside a `<skill>` element. */
-function escapeXml(value: string): string {
-	return value
-		.replace(/&/g, "&amp;")
-		.replace(/</g, "&lt;")
-		.replace(/>/g, "&gt;")
-		.replace(/"/g, "&quot;")
-		.replace(/'/g, "&apos;");
+// --- `pi-ai/compat` subpath -------------------------------------------------
+// The subpath is real in upstream pi-ai (`dist/compat.js`) and absent under
+// omp, which serves the same catalog from the package root — so this cannot be
+// a static import: a host without the subpath would fail the whole extension
+// at load. Resolved once, behind a catch.
+let compatModule: HostModule | undefined;
+try {
+	compatModule = (await import("@earendil-works/pi-ai/compat")) as HostModule;
+} catch {
+	compatModule = undefined;
 }
 
-/**
- * Port of pi's `formatSkillsForPrompt` (same output, verified against the
- * installed pi-ai catalog), used when the host does not export it. Both hosts
- * render the same block, so a skill block handed to Claude Code reads
- * identically whichever one loaded us.
- */
-export function localFormatSkillsForPrompt(skills: Skill[], fileReadTool = "read"): string {
-	const visible = skills.filter((skill) => !skill.disableModelInvocation);
-	if (visible.length === 0) return "";
-	const readInstruction =
-		fileReadTool === "read"
-			? "Use the read tool to load a skill's file when the task matches its description."
-			: fileReadTool === "bash"
-				? "Use bash to load a skill's file when the task matches its description."
-				: "Load a skill's file when the task matches its description.";
-	const lines = [
-		"",
-		"",
-		"The following skills provide specialized instructions for specific tasks.",
-		readInstruction,
-		"When a skill file references a relative path, resolve it against the skill directory (parent of SKILL.md / dirname of the path) and use that absolute path in tool commands.",
-		"",
-		"<available_skills>",
-	];
-	for (const skill of visible) {
-		lines.push("  <skill>");
-		lines.push(`    <name>${escapeXml(skill.name)}</name>`);
-		lines.push(`    <description>${escapeXml(skill.description)}</description>`);
-		lines.push(`    <location>${escapeXml(skill.filePath)}</location>`);
-		lines.push("  </skill>");
-	}
-	lines.push("</available_skills>");
-	return lines.join("\n");
+/** Replace the resolved compatibility module. Tests only. */
+export function __setCompatModuleForTest(module: HostModule | undefined): void {
+	compatModule = module;
 }
 
-/** The host's skills-block formatter, or the local port when it has none (omp). */
-export function formatSkillsForPrompt(skills: Skill[], fileReadTool = "read"): string {
-	const hostFormatter = hostFn(host.codingAgent, "formatSkillsForPrompt");
-	if (hostFormatter) {
+// --- Agent dir / host identity ---------------------------------------------
+
+function expandTilde(p: string): string {
+	return p.startsWith("~") ? join(homedir(), p.slice(1)) : p;
+}
+
+/** Port of pi's getAgentDir: `PI_CODING_AGENT_DIR` or `~/.pi/agent`. */
+export function localGetAgentDir(): string {
+	const envDir = process.env.PI_CODING_AGENT_DIR;
+	if (envDir) return expandTilde(envDir);
+	return join(homedir(), ".pi", "agent");
+}
+
+/** The agent dir the host thinks it has (state, logs, config live here). */
+export function getAgentDir(): string {
+	const fn = hostFn(host.codingAgent, "getAgentDir");
+	if (fn) {
 		try {
-			const block = hostFormatter(skills as never, fileReadTool as never);
-			if (typeof block === "string") return block;
+			const dir = fn();
+			if (typeof dir === "string" && dir) return dir;
 		} catch {
-			// A host formatter that throws on our input is still a missing
-			// formatter: fall through to the port rather than fail the turn.
+			// fall through to the local port
 		}
 	}
-	return localFormatSkillsForPrompt(skills, fileReadTool);
+	return localGetAgentDir();
 }
 
-// --- Keybinding hints ------------------------------------------------------
-
-/** A hint suffix for a TUI line: the host's themed hint when it has one, else
- *  the plain description. Cosmetic either way — never worth failing a render. */
-export function keyHint(key: string, description: string): string {
-	// Upstream exports it from pi-coding-agent; omp dropped it there and kept
-	// `keyHint` in pi-tui (its pi-tui shim re-exports the canonical package).
-	for (const module of [host.codingAgent, host.tui]) {
-		const hint = hostFn(module, "keyHint");
-		if (hint) {
-			try {
-				const rendered = hint(key as never, description as never);
-				if (typeof rendered === "string" && rendered) return rendered;
-			} catch {
-				// An unknown keybinding name is a host-side lookup miss.
-			}
-		}
-	}
-	return description;
-}
+/** The host pi version, for diagnostics; "unknown" on a host that hides it. */
+export const PI_VERSION: string =
+	typeof host.codingAgent.VERSION === "string" ? host.codingAgent.VERSION : "unknown";
 
 // --- Transcript helpers ----------------------------------------------------
 
@@ -171,7 +138,7 @@ export function localGetCurrentTools(messages: ContextMessage[]): TranscriptTool
 
 /** Every system message replayed into one: content appended, sections patched by
  *  name, tools resolved like `localGetCurrentTools`. */
-export function localGetCurrentSystemMessage(messages: ContextMessage[]): SystemMessageLike {
+export function localGetCurrentSystemMessage(messages: ContextMessage[]): SystemMessageLike | undefined {
 	const content: string[] = [];
 	const sections = new Map<string, unknown>();
 	let timestamp: number | undefined;
@@ -187,6 +154,7 @@ export function localGetCurrentSystemMessage(messages: ContextMessage[]): System
 		}
 	}
 	const tools = localGetCurrentTools(messages);
+	if (timestamp === undefined && tools.length === 0) return undefined;
 	return {
 		role: "system",
 		content: content.join("\n\n"),
@@ -196,84 +164,156 @@ export function localGetCurrentSystemMessage(messages: ContextMessage[]): System
 	} as SystemMessageLike;
 }
 
+/** A system message's full text: its content plus its sections, blank-line joined. */
+export function localGetSystemMessageText(message: SystemMessageLike): string {
+	const parts = [localContentText(message.content as string | { type: string; text?: string }[])];
+	const sections = (message as SystemMessageLike & { sections?: Record<string, unknown> }).sections;
+	for (const text of Object.values(sections ?? {})) {
+		if (text !== null && text !== undefined) parts.push(String(text));
+	}
+	return parts.filter((part) => part.length > 0).join("\n\n");
+}
+
 /** Host helper when the host has it (upstream pi-ai), else the local port —
- *  omp's pi-ai carries none of these three. */
-function hostOrLocal<T>(module: HostModule, name: string, local: T): T {
-	const host = hostFn(module, name);
-	if (!host) return local;
+ *  omp's pi-ai carries none of these. Resolved per call, so a namespace read
+ *  also honours a host swapped in after load (tests). */
+function hostOrLocal<T>(moduleName: "ai" | "codingAgent", name: string, local: T): T {
 	return ((...args: never[]) => {
-		try {
-			const result = host(...args);
-			return result === undefined ? (local as (...a: never[]) => unknown)(...args) : result;
-		} catch (error) {
-			console.error(`claude-bridge: host ${name} failed: ${error}`);
-			return (local as (...a: never[]) => unknown)(...args);
+		const hostF = hostFn(host[moduleName], name);
+		if (hostF) {
+			try {
+				const result = hostF(...args);
+				if (result !== undefined) return result;
+			} catch (error) {
+				console.error(`claude-bridge: host ${name} failed: ${error}`);
+			}
 		}
+		return (local as (...a: never[]) => unknown)(...args);
 	}) as T;
 }
 
-export const contentText: typeof localContentText = hostOrLocal(host.ai, "contentText", localContentText);
-export const getCurrentTools: typeof localGetCurrentTools = hostOrLocal(host.ai, "getCurrentTools", localGetCurrentTools);
+export const contentText: typeof localContentText = hostOrLocal("ai", "contentText", localContentText);
+export const getCurrentTools: typeof localGetCurrentTools = hostOrLocal("ai", "getCurrentTools", localGetCurrentTools);
 export const getCurrentSystemMessage: typeof localGetCurrentSystemMessage = hostOrLocal(
-	host.ai,
+	"ai",
 	"getCurrentSystemMessage",
 	localGetCurrentSystemMessage,
 );
+export const getSystemMessageText: typeof localGetSystemMessageText = hostOrLocal(
+	"ai",
+	"getSystemMessageText",
+	localGetSystemMessageText,
+);
 
-// --- TypeBox facade --------------------------------------------------------
+// --- Extension tool-call guard --------------------------------------------
 
-/** The standalone `typebox` package, resolved at load and only when the host
- *  has no facade of its own: a host that does not ship the peer dependency
- *  (omp installs extension packages on its own terms) must not fail the whole
- *  extension over an opt-in tool's schema builder. */
-async function importTypebox(): Promise<typeof import("typebox").Type | undefined> {
-	try {
-		return (await import("typebox")).Type;
-	} catch {
-		return undefined;
+export const isToolCallEventType = ((toolName: string, event: unknown) => {
+	const hostF = hostFn(host.codingAgent, "isToolCallEventType");
+	if (hostF) {
+		try {
+			return hostF(toolName as never, event as never);
+		} catch {
+			// fall through to the local check
+		}
 	}
-}
+	return (event as { toolName?: unknown } | null)?.toolName === toolName;
+}) as typeof hostIsToolCallEventType;
 
-let typeboxFallback: typeof import("typebox").Type | undefined = await importTypebox();
+// --- Streaming event stream ------------------------------------------------
 
-/** Replace the resolved TypeBox fallback. Tests only. */
-export function __setTypeboxFallbackForTest(facade: typeof import("typebox").Type | undefined): void {
-	typeboxFallback = facade;
-}
+export const createAssistantMessageEventStream: typeof hostCreateStream = ((...args: never[]) => {
+	const hostF = hostFn(host.ai, "createAssistantMessageEventStream");
+	if (!hostF) {
+		throw new Error("claude-bridge: this host does not export createAssistantMessageEventStream from @earendil-works/pi-ai");
+	}
+	return hostF(...args);
+}) as typeof hostCreateStream;
+
+// --- Tool-call argument streaming ------------------------------------------
 
 /**
- * The TypeBox facade to build tool schemas with. Both hosts export it from the
- * pi-ai root (upstream pi-ai moved it there when the standalone package lost
- * the runtime export; omp bridges it to its own TypeBox facade), so the
- * host wins over the peer dependency, which may not be installed.
+ * Fallback for pi-ai's `ToolCallArgumentsStream` (missing on older host
+ * bundles). Re-parses the accumulated text instead of streaming it
+ * incrementally: partial arguments simply lag until the JSON is complete,
+ * while `finish()` reports a malformed document the same way the host does.
  */
-export function hostType(): typeof import("typebox").Type | undefined {
-	return (host.ai as { Type?: typeof import("typebox").Type }).Type ?? typeboxFallback;
-}
-
-// --- Model catalog ---------------------------------------------------------
-/** `pi-ai/compat`'s getModels, resolved at load. The subpath is real in
- *  upstream pi-ai (`dist/compat.js`) and absent under omp, which serves the
- *  same catalog from the package root — so this cannot be a static import: a
- *  host without the subpath would fail the whole extension at load. The
- *  dynamic import sits behind `??`, so a host whose root already exports the
- *  catalog (omp) never evaluates it. */
-async function importCompatCatalog(): Promise<((...args: never[]) => unknown) | undefined> {
-	try {
-		const compat = (await import("@earendil-works/pi-ai/compat")) as HostModule;
-		return hostFn(compat, "getModels");
-	} catch {
-		return undefined;
+export class LocalToolCallArgumentsStream {
+	#text = "";
+	#arguments: Record<string, unknown> = {};
+	get text(): string {
+		return this.#text;
+	}
+	append(delta: string): Record<string, unknown> {
+		this.#text += delta;
+		this.#refresh();
+		return this.#arguments;
+	}
+	replace(text: string): { delta: string | undefined; arguments: Record<string, unknown> } {
+		if (text.startsWith(this.#text)) {
+			const delta = text.slice(this.#text.length);
+			return { delta, arguments: delta === "" ? this.#arguments : this.append(delta) };
+		}
+		this.#text = "";
+		this.#arguments = {};
+		return { delta: undefined, arguments: this.append(text) };
+	}
+	finish(): { arguments: Record<string, unknown>; argumentsError?: string } {
+		if (!this.#text.trim()) return { arguments: {} };
+		try {
+			const parsed = JSON.parse(this.#text);
+			if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+				throw new Error("Tool arguments must be a JSON object");
+			}
+			return { arguments: parsed as Record<string, unknown> };
+		} catch (error) {
+			return {
+				arguments: {},
+				argumentsError: `${error instanceof Error ? error.message : String(error)}\n\nReceived arguments:\n${this.#text}`,
+			};
+		}
+	}
+	#refresh(): void {
+		try {
+			const parsed = JSON.parse(this.#text);
+			if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+				this.#arguments = parsed as Record<string, unknown>;
+			}
+		} catch {
+			// still incomplete JSON: keep the last complete partial
+		}
 	}
 }
 
-let compatCatalog: ((...args: never[]) => unknown) | undefined = await importCompatCatalog();
+const HostToolArgsStream = host.ai.ToolCallArgumentsStream as (new () => HostToolCallArgumentsStream) | undefined;
+export const ToolCallArgumentsStream = (HostToolArgsStream ??
+	LocalToolCallArgumentsStream) as unknown as typeof HostToolCallArgumentsStream;
 
-/** Replace the resolved compatibility catalog. Tests only, since in production
- *  it is resolved once, at load, from whichever pi-ai the host provides. */
-export function __setCompatCatalogForTest(source: ((...args: never[]) => unknown) | undefined): void {
-	compatCatalog = source;
+// --- Cost ---------------------------------------------------------------
+
+export function localCalculateCost(model: Model<any>, usage: Parameters<typeof hostCalculateCost>[1]): ReturnType<typeof hostCalculateCost> {
+	const inputTokens = usage.input + usage.cacheRead + usage.cacheWrite;
+	let rates = model.cost as typeof model.cost & { tiers?: { inputTokensAbove: number; input: number; output: number; cacheRead: number; cacheWrite: number }[] };
+	let matchedThreshold = -1;
+	for (const tier of (model.cost as { tiers?: typeof rates["tiers"] }).tiers ?? []) {
+		if (inputTokens > tier.inputTokensAbove && tier.inputTokensAbove > matchedThreshold) {
+			rates = tier as unknown as typeof rates;
+			matchedThreshold = tier.inputTokensAbove;
+		}
+	}
+	const longWrite = (usage as { cacheWrite1h?: number }).cacheWrite1h ?? 0;
+	const shortWrite = usage.cacheWrite - longWrite;
+	usage.cost.input = (rates.input / 1000000) * usage.input;
+	usage.cost.output = (rates.output / 1000000) * usage.output;
+	usage.cost.cacheRead = (rates.cacheRead / 1000000) * usage.cacheRead;
+	usage.cost.cacheWrite = (rates.cacheWrite * shortWrite + rates.input * 2 * longWrite) / 1000000;
+	usage.cost.total = usage.cost.input + usage.cost.output + usage.cost.cacheRead + usage.cost.cacheWrite;
+	(usage.cost as { totalFromProvider?: boolean }).totalFromProvider = false;
+	return usage.cost;
 }
+
+export const calculateCost: typeof hostCalculateCost = hostOrLocal("ai", "calculateCost", localCalculateCost);
+
+// --- Model catalog ---------------------------------------------------------
 
 /**
  * The anthropic model catalog. omp re-exports it from its pi-ai root
@@ -283,7 +323,7 @@ export function __setCompatCatalogForTest(source: ((...args: never[]) => unknown
  * says why.
  */
 export function getModels(provider: string): ReturnType<typeof hostGetModelsType> {
-	const sources = [hostFn(host.ai, "getModels"), compatCatalog].filter(
+	const sources = [hostFn(host.ai, "getModels"), compatModule ? hostFn(compatModule, "getModels") : undefined].filter(
 		(source): source is (...args: never[]) => unknown => source !== undefined,
 	);
 
@@ -303,3 +343,25 @@ export function getModels(provider: string): ReturnType<typeof hostGetModelsType
 	);
 	return [] as unknown as ReturnType<typeof hostGetModelsType>;
 }
+
+// --- One-shot provider registry -------------------------------------------
+
+let registerProviderWarned = false;
+
+/**
+ * Register the bridge's direct-call provider with pi-ai's own registry
+ * (extensions calling pi-ai's complete()); upstream serves this from
+ * `pi-ai/compat`, which a host without that subpath lacks. Degrades to a
+ * one-time warning: normal provider turns do not use this path.
+ */
+export const registerApiProvider: typeof hostRegisterApiProviderType = ((provider: Parameters<typeof hostRegisterApiProviderType>[0], sourceId?: string) => {
+	const fn = (compatModule ? hostFn(compatModule, "registerApiProvider") : undefined) ?? hostFn(host.ai, "registerApiProvider");
+	if (fn) return fn(provider as never, sourceId as never);
+	if (!registerProviderWarned) {
+		registerProviderWarned = true;
+		console.error(
+			"claude-bridge: this host does not expose registerApiProvider, so direct pi-ai complete() calls to claude-bridge models are unavailable (normal turns are unaffected)",
+		);
+	}
+	return undefined;
+}) as typeof hostRegisterApiProviderType;

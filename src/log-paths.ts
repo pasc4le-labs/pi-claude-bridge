@@ -7,7 +7,7 @@
  * Paths resolve per call rather than at import time, so tests can swap the
  * environment mid-process and see the new paths immediately.
  */
-import { getAgentDir } from "@earendil-works/pi-coding-agent";
+import { getAgentDir } from "./pi-host.js";
 import { join } from "path";
 
 export function debugLogPath(): string {

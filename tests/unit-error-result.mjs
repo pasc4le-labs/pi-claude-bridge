@@ -93,15 +93,28 @@ describe("a rate-limited failure", () => {
 
 	it("labels only the failure it caused, not a later one", async () => {
 		const c = makeCtx();
-		await consume(c, [rejection, limitResult, errorResult]);
+		await consume(c, [rejection, limitResult]);
+		// The failure ends that query; the context's next query fails on its own.
+		c.resetTurnState(fakeModel);
+		await consume(c, [errorResult]);
 
 		assert.strictEqual(c.turnOutput.errorMessage, errorResult.result);
 	});
+});
 
-	it("leaves an unrelated failure alone", async () => {
+// Recorded 2026-11-10 (diag/EXTRA-USAGE-400.md): Extra Usage off, pi 1.4.0's prompt
+// appended, plan at 16%. No rate_limit_event precedes it.
+describe("an extra-usage refusal with no plan window rejected", () => {
+	it("says the system prompt may have been read as a third-party app", async () => {
+		const refusal = {
+			type: "result", subtype: "success", is_error: true, api_error_status: 400,
+			result: "API Error: 400 You're out of extra usage. Add more at claude.ai/settings/usage and keep going.",
+		};
 		const c = makeCtx();
-		await consume(c, [errorResult]);
-		assert.strictEqual(c.turnOutput.errorMessage, errorResult.result);
+		await consume(c, [refusal]);
+
+		assert.ok(c.turnOutput.errorMessage.startsWith(refusal.result), "keeps Claude Code's own wording first");
+		assert.match(c.turnOutput.errorMessage, /third-party app/);
 	});
 });
 
@@ -114,22 +127,11 @@ describe("error results", () => {
 		assert.strictEqual(c.turnOutput.errorMessage, errorResult.result);
 
 		const stream = c.currentPiStream;
-		__test.finalizeCurrentStream(c, c.turnOutput.stopReason);
+		__test.finalizeCurrentStream(c);
 		const terminal = stream.events.at(-2);
 		assert.strictEqual(terminal.type, "error");
 		assert.strictEqual(terminal.reason, "error");
 		assert.strictEqual(terminal.error.errorMessage, errorResult.result);
-	});
-
-	it("does not re-emit text the synthetic assistant message already delivered", async () => {
-		const c = makeCtx();
-		await consume(c, [
-			{ type: "assistant", message: { model: "<synthetic>", content: [{ type: "text", text: errorResult.result }] } },
-			errorResult,
-		]);
-
-		const texts = c.turnOutput.content.filter((b) => b.type === "text");
-		assert.deepStrictEqual(texts.map((b) => b.text), [errorResult.result]);
 	});
 
 	// A consumer that fails over only before output commits, such as
@@ -145,7 +147,7 @@ describe("error results", () => {
 		]);
 
 		const stream = c.currentPiStream;
-		__test.finalizeCurrentStream(c, c.turnOutput.stopReason);
+		__test.finalizeCurrentStream(c);
 
 		const beforeTerminal = stream.events.slice(0, -2);
 		assert.ok(
@@ -154,7 +156,7 @@ describe("error results", () => {
 		);
 		assert.strictEqual(stream.events.at(-2).type, "error");
 		assert.strictEqual(stream.events.at(-2).error.errorMessage, errorResult.result);
-		// The wording still reaches pi's transcript as the failed turn's content.
+		// The wording still reaches pi's transcript as the failed turn's content, once.
 		assert.deepStrictEqual(c.turnOutput.content, [{ type: "text", text: errorResult.result }]);
 	});
 
@@ -193,22 +195,26 @@ describe("error results", () => {
 		assert.deepStrictEqual(c.turnOutput.content, [{ type: "text", text: "done" }]);
 
 		const stream = c.currentPiStream;
-		__test.finalizeCurrentStream(c, c.turnOutput.stopReason);
+		__test.finalizeCurrentStream(c);
 		assert.strictEqual(stream.events.at(-2).type, "done");
 	});
 
-	// A turn that ended on a tool call has already closed its pi stream, and the
-	// guard that suppresses content events for a closed stream used to swallow the
-	// result message with it — so a 429 mid-tool set no stopReason, no
-	// errorMessage, and logged nothing at all.
-	it("records a failure that arrives after the turn ended on a tool call", async () => {
+	// A turn that ended on a tool call has already closed its pi stream, and its
+	// turnOutput is the message pi recorded (issue #181). A failure arriving then
+	// still closes stdin and consumes the rate-limit rejection, but leaves that
+	// message alone.
+	it("leaves a turn that ended on a tool call unchanged", async () => {
 		const c = makeCtx();
 		c.currentPiStream = null; // what the tool boundary leaves behind
+		let stdinEnded = false;
+		c.promptStream = { end: () => { stdinEnded = true; } };
+		const finalized = structuredClone(c.turnOutput);
 
-		await consume(c, [errorResult]);
+		await consume(c, [{ type: "rate_limit_event", rate_limit_info: { status: "rejected" } }, errorResult]);
 
-		assert.strictEqual(c.turnOutput.stopReason, "error");
-		assert.strictEqual(c.turnOutput.errorMessage, errorResult.result);
+		assert.deepStrictEqual(c.turnOutput, finalized);
+		assert.ok(stdinEnded);
+		assert.strictEqual(c.rateLimitRejection, null);
 	});
 
 	it("reports the dedicated error subtypes", async () => {

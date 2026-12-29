@@ -1,5 +1,12 @@
 # Changelog
 
+## UNRELEASED
+
+- **Sync with upstream 0.13.4 (fork)** — brings the fork from upstream v0.9.3 (its base for 0.9.4–0.9.6) to 0.13.4: upstream's session-sync rewrite (content digests, record cutting, persisted pointers), prompt/tool/skill forwarding, AskClaude moved to its own package, `provider.userSettings`/`disableAllHooks`/`systemPromptPreset`, and the 0.9.4–0.13.4 fixes. Fork features carried over: per-directory accounts (`accounts.dirs`/`accounts.paths`, now recorded as `claudeDir` on session state and in the persisted session store; a session moving to another account rebuilds in its own directory and leaves the old file in place) and the oh-my-pi host shim (`src/pi-host.ts`, extended to the new host surface: `getAgentDir`, `VERSION`, `isToolCallEventType`, `getSystemMessageText`, `ToolCallArgumentsStream`, `createAssistantMessageEventStream`, `calculateCost`, `getModels`, `registerApiProvider`).
+- **Fix: `prompt-capture: no capture for this ... system prompt` errors (fork, via upstream)** — upstream deleted prompt capture entirely: pi's assembled `systemPrompt` is now forwarded to Claude Code as the preset's append (or as a plain string with `provider.systemPromptPreset: false`), so the capture-key mismatch that failed every turn can no longer happen. The fork-local section-order patch from 0.9.2 is obsolete and removed.
+
+## Fork history (based on upstream 0.9.3)
+
 ## 0.9.6 — 2026-10-19
 
 - **Fix: omp loads past the pi-ai shim too (fork)** — 0.9.5 fixed the coding-agent surface, and omp then failed on `pi-ai`'s: `contentText`, `getCurrentTools` and `getCurrentSystemMessage` do not exist anywhere in `@oh-my-pi/pi-ai@18.12.2` ("Export named 'contentText' not found in module 'omp-legacy-pi-bundled:@oh-my-pi/pi-ai'"). They are ported into `src/pi-host.ts` from pi-ai's own implementations (content joined with blank lines, sections patched by name, tools replayed through their add/remove deltas) and used only when the host lacks them, so upstream pi keeps its own. The rest of the pi-ai surface omp does provide (`StringEnum`, `calculateCost`, `Type`, `getModels`, `createAssistantMessageEventStream`) stays as is. Tests: three cases in `tests/unit-pi-host.mjs`, including byte-for-byte equality with the host's helpers.
@@ -12,6 +19,84 @@
 
 - **Add: per-directory Claude accounts (fork)** — `accounts.dirs` maps names to Claude Code config directories and `accounts.paths` routes cwd prefixes to them (longest prefix wins, boundary-matched, `default` reserved for the launch login). A routed query points `CLAUDE_CONFIG_DIR` at that account for the Claude Code child and drops inherited `ANTHROPIC_API_KEY`/`CLAUDE_CODE_OAUTH_TOKEN`/`ANTHROPIC_AUTH_TOKEN`, which would otherwise win over the account's stored login. Session mirrors record their account, so a session that moves between accounts rotates to a fresh Claude Code session instead of resuming (or deleting) a file under another account's directory. Global config only; a broken table is logged and warned about rather than failing activation. Not upstream feature work: see the fork note in README.md. Tests: `tests/unit-accounts.mjs`, `tests/unit-account-routing.mjs`.
 - **Fix: routing tables that parse but cannot match are reported (fork)** — `dirs` with no `paths` rules, and a `paths`/`dirs` block written at the top level of the config file instead of inside `accounts`, both read as "nothing configured" and would otherwise fall back to the launch login with no symptom but the wrong subscription being billed.
+
+## 0.13.4 — 2026-12-22
+
+- **Add: 1M context for Opus 5.6 and Sonnet 5.6 (#334)** — Request `[1m]` explicitly so Claude Code no longer limits these models to 200K in the bridge. Thanks @jacargentina and @williamleong.
+- **Add: `provider.disableAllHooks` (#269, #317)** — Stops Claude Code from running your `~/.claude/settings.json` and plugin hooks inside bridge turns, for setups where a pi extension runs them instead. Thanks @novarii and @voiji.
+- **Add: `provider.userSettings: false` skips `~/.claude/settings.json` (#252)** — Claude Code then runs bridge turns without the user's hooks, plugins, `env` and `apiKeyHelper`; defaults to `true` for backward compatibility. Thanks @Nyuuk.
+- **Fix: rebuilds with unchanged history keep the prompt cache** — When the model, system prompt and cwd haven't changed, the bridge carries over Claude Code's own context records so the rebuilt request matches what's cached.
+- **Fix: rebuilt `@file` attachments send the text Claude Code originally sent** — Their stored rendering is carried along instead of being re-rendered.
+- **Fix: a reply Claude Code drops on load can no longer break every later turn (#311)** — Resume and fork only name records CC keeps, and an anchor whose record is gone from the file now rebuilds instead of failing. Thanks @SamuelBadr.
+- **Hardening: cut resolution keeps a sibling attachment sharing a parent** — Raised in #327; not seen in real transcripts. Thanks @Oskii.
+- **Fix: no 400 loop when the last turn converts to nothing (#248)** — A rebuilt session whose tail was thinking from another provider, or a reply cut off mid-thought, ended on a placeholder the API rejects, and every retry failed the same way. Turn now dropped. Thanks @vnetmx.
+
+## 0.13.3 — 2026-12-09
+
+- **Fix: the turn after an abort no longer starts without pi's tools (#306)** — After an aborted tool call, a restart or a compaction, Claude Code could send the next prompt before registering pi's tools, so the model couldn't call any. Thanks @Zikoat and @Termina1.
+- **Fix: resume cleanly after a thinking-only reply (#305)** — The next prompt no longer fails or replays Claude Code's hidden retry prompt or filler reply, even in older sessions. Thanks @Termina1.
+- **Fix: no stuck `Session boundary … is absent from the transcript` errors (#290)** — After Claude Code retried an empty stream without streaming, the bridge could save an id missing from its transcript and fail every later turn; sessions already stuck recover. Thanks @MataM15 and @noahreese-dev.
+- **Fix: rate limit warnings no longer repeat on every message (#315)** — Each quota window warns at new 5% steps and starts fresh at reset; the Extra Usage warning shows once per pi process. Thanks @Max-Tayne.
+- **Fix: no `<total_tokens>` countdown reminders** — On Haiku 5.5, Sonnet 4.6 and older models, Claude Code no longer adds a made-up "tokens left" budget after every prompt and tool result.
+
+## 0.13.2 — 2026-11-30
+
+- **Fix: no multi-second delay before each query on Linux (#287)** — To work around an issue in the upstream Agent SDK, the bridge now finds Claude Code's bundled binary itself and memoizes it. Thanks @MiguezPablo.
+- **Fix: prevent hangs and missing history in rebuilt sessions (#297)** — Stale Claude Code checkpoints no longer hide the new prompt or recent messages. Thanks @Kiraibens.
+- **Fix: extensions can call claude-bridge models directly through pi-ai (#268)** — Tools like `session_query` that call pi-ai's `complete()` no longer fail with `No API provider registered for api: claude-bridge`. These one-shot calls run in their own Claude Code process and leave the conversation's session alone; calls with tools or history are not supported. Thanks @james-tindal.
+- **Fix: one-off calls report token usage and use your Claude Code auth settings** — Compaction and branch summaries and direct pi-ai calls no longer report zero tokens and cost, and now read `~/.claude/settings.json` like normal turns (auth via `env`/`apiKeyHelper`, model routing) while running in Claude Code's safe mode, without your skills, plugins, hooks or slash commands. A call cancelled before it starts no longer launches Claude Code.
+
+## 0.13.1 — 2026-11-27
+
+- **Fix: preserve parent UI when headless subagents start (#292)** — Rate-limit warnings and other bridge notices still reach the parent session. Thanks @leierx.
+- **Fix: rate-limit headers carry utilization for overage and warning-only events (#275)** — When Claude Code's event has no per-window table, its own window's utilization and reset fill the `anthropic-ratelimit-unified-*` headers. Thanks @Ribelio.
+- **Fix: tool call arguments now stream as deltas arrive (#294)** — Partial tool call JSON is parsed incrementally instead of waiting for a complete JSON object, so pi tool renderers show paths, commands and previews while streaming. Thanks @dandjo.
+- **Fix: no stray `"No response requested."` reply when resuming after a tool result (#274)** — Applies to the bundled Claude Code after mid-turn compaction or restart. Thanks @steve-wecompare, @ricardofelixb, @georgeharker and @alfred-marketingagranel.
+
+## 0.13.0 — 2026-11-16
+
+- **Add: new system prompt handling including option to suppress Claude Code system prompt (#112, #185)** — The bridge appends pi's prompt to Claude Code's preset as pi renders it (tools, rules, docs and context files included) instead of just selected parts. Set `provider.systemPromptPreset: false` to send pi's prompt alone, without Claude Code's preset. These changes simplify the code and remove a whole category of bugs: #71, #72, #153, #158, #178, #247, #249. Thanks @iamhucong and @jmtoepperwien. 
+- **Fix: tool calls rejected by Claude Code no longer hang the turn (#218)** — We now fail the turn if a tool call is rejected (e.g. because Claude Code permission hook blocked). Running tools are not canceled or undone. Unknown and wrong-case tool names are intentionally ignored so CC can retry itself. If CC sends invalid arguments it can now require a new user prompt to continue. Thanks @sonSunnoi.
+- **Add: Claude Mythos 5.2 and 5.1 with 1M context (#259)** — pi-ai doesn't list these access-gated models, so the bridge now adds them, cloned from the Fable releases they shipped beside. Measured at 1M on Max. Listed last in `/model`; requests fail on accounts without Mythos access. Thanks @borski.
+
+## 0.12.0 — 2026-11-10
+
+- **Add: Claude Fable 5.2 with 1M context** — Agent SDK bumped to 0.3.321 (Claude Code 2.1.321), which knows Fable 5.2; AskClaude's too.
+- **Bump: require pi ≥1.5.1** — Also for AskClaude.
+- **Remove: the system prompt guard** — pi 1.5's prompt no longer trips Anthropic's third-party billing check.
+- **Add: warn when an extension's per-request message keeps rewriting the prompt cache (#246)** — A message added to every request but never saved (for example from a `context` hook, as pi-todo-rail does) makes each request rewrite the whole cache; the bridge now says so once, quoting the message.
+- **Add: warn when Extra Usage is billed with plan limits left** — Claude Code's `overageInUse` without a reached plan limit, or an "out of extra usage" error with none, now points at the system prompt.
+
+## 0.11.0 — 2026-11-06
+
+- **Breaking: AskClaude moved to its own package** — Run `pi install npm:pi-claude-bridge-askclaude` if you want to keep using the AskClaude tool.
+- **Refactor: code simplification and removal of dead/duplicated code** — No change in behavior intended. Tool results are no longer serialized for the debug log when debug is off, and the package no longer depends on `pi-tui`, `typebox` or `change-case`.
+- **Fix: a Claude Code output style no longer reaches bridge turns (#220)** — The provider runs Claude Code with its default output style, so a custom `outputStyle` in `~/.claude/settings.json` no longer competes with pi's system prompt.
+- **Fix: a tool that failed with no output no longer breaks the session (#227)** — A rebuilt session sent the empty error result as-is, which the API rejects on every later turn. Empty results now get the same placeholder text Claude Code uses live. This also applies when AskClaude sends pi's conversation to Claude Code. Thanks @ShyftXero.
+- **Fix: JSON-encoded tool arguments no longer rebuild the session every prompt (#242)** — pi now gets the arguments as Claude Code converted them. Thanks @alppp.
+- **Fix: `--thinking off` turns thinking off (#152, #209)** — On models that allow it; Claude Code keeps it on for Haiku 5.5. Thanks @pcbeingused333.
+- **Fix: Claude Code env vars to prevent useless reminders and truncate tool descriptions** — Opt out of CC adding "The user hasn't heard from you" reminders. Increase tool description limit from 4k chars to 16k chars.
+- **Remove: startup notice about `provider.plan`** — Current models get 1M context on every plan; `plan` only matters for Opus 4.6.
+- **Tests: remove redundant tests** — Drop integration and unit tests that repeated other tests or covered cc-session-io rather than the bridge.
+
+## 0.10.0 — 2026-11-04
+
+- **Breaking: Claude settings files in the repo and project-level `provider` config are ignored (#198)** — Claude Code's project and local settings (`.claude/settings.json`, `.claude/settings.local.json`) are no longer loaded, so a repo's hooks, `apiKeyHelper` and `env` don't run; `~/.claude/settings.json` still applies. A project `.pi/claude-bridge.json` can no longer set `provider` options, which include the Claude Code executable path; set them at user-level in `~/.pi/agent/claude-bridge.json`. Thanks @superninjv.
+- **Fix: session sync keeps Claude Code history that still matches pi's (#222)** — The bridge now compares message content instead of counting messages, so it catches edits and keeps everything up to the first difference. Rewinds, edits, interruptions and restarts fork or trim the Claude Code session instead of rebuilding it, preserving prompt cache and thinking. History edits made while a query waits on a tool are caught before the result is delivered. Fixes #30, #42, #62, #86, #103, #165, #182, #202, #243; helps #55, #77, #114, #207. Builds on PR #136; thanks @sonSunnoi and @rochecompaan.
+- **Fix: changed instructions reach Claude Code mid-session** — Edited AGENTS.md/CLAUDE.md, skills or extension prompt sections now take effect on the next turn (for example after `/reload`) instead of waiting for a new session. That turn costs one cache miss.
+- **Fix: rewritten history sends tool output as Claude Code first sent it (#207)** — After an edit, output Claude Code had saved to a file is sent as its short notice again instead of in full, and images keep their source line. Requires cc-session-io `^0.4.1`.
+- **Fix: `/fork` and clone keep the prompt cache and earlier thinking** — they now continue from the parent's Claude Code session instead of re-sending the whole conversation.
+- **Fix: the query left after a `terminate: true` tool (#210, #200, issue #199)** — `pi -p` now exits instead of being kept alive by it, and aborting the next run works. Thanks @maxboettinger, @orshih6 and @cootue.
+- **Fix: a tool result could reach another pi session's query (#111)** — when two sessions in one process share history (a worker seeded from its host, a fork), one session's turn could be delivered into the other's waiting Claude Code query and answered from that conversation. Results now go only to their own session's query. Thanks @iamhucong and @Adeptask.
+- **Fix: say when requests are billed to Extra Usage (#201, #213)** — The rate limit warning now says when Extra Usage is serving requests past the plan limit. The README install steps now cover logging in to Claude Code and picking `claude-bridge` models instead of pi's built-in `anthropic` ones.
+- **Add: pi's provider `env` reaches Claude Code** — A `claude-bridge` credential's `env` in `auth.json`, or a caller's per-request `env`, now applies to Claude Code's environment, so a proxy or gateway can apply to bridge requests only; an empty value unsets a variable, e.g. to keep an exported `ANTHROPIC_BASE_URL` (#107) away from Claude Code. See README "Claude Code's environment".
+- **Fix: no stray "Continue from where you left off." prompt when a session resumes at a tool result (#145)** — after a tool that ends the run (`terminate: true`) or a history edit, Claude Code could insert that user message ahead of pi's prompt. Thanks @Karrq.
+- **Fix: queued steering keeps MCP input open through later turns (#172)** — Keep Claude Code's input open until each steer is replayed into a turn, then close after that turn completes. An error result still ends the query, so a steer Claude Code had queued can no longer run on and replace the failure. Thanks @Maverobot.
+- **Fix: an abort or error could change a finished tool-call turn (issue #181)** — after a turn ended on a tool call, pi's copy of that message was changed to aborted/error, which could later orphan its tool result on Codex. Thanks @good-nightmoon.
+- **Fix: environment leaks to and from Claude Code (#198)** — The non-essential-traffic flag is set only for Claude Code, not on pi's own process, so commands pi runs no longer inherit it. When pi is started from inside a Claude Code session, that session's markers (entrypoint, session id, env file, IDE port) no longer reach the bridge's Claude Code. Thanks @superninjv.
+- **Fix: bash default timeout broke the prompt cache on rebuild (#203)** — The 120s default now applies when the command runs instead of being saved in pi's history, so rebuilt sessions match Claude Code's. A `background: true` call does not receive the default. Thanks @cad0p, @superninjv and @vindavs.
+- **Bump: Claude Agent SDK 0.3.308 (Claude Code 2.1.308)** — Claude Code's new per-request log in session files is turned off; it made them about a third larger.
+- **Debug: opt-in cache trace** — `CLAUDE_BRIDGE_TRACE_DIR` logs session decisions to help diagnose prompt-cache loss. See `diag/CACHE.md`.
 
 ## 0.9.3 — 2026-10-13
 

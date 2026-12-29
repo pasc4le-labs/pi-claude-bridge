@@ -12,10 +12,10 @@
  */
 import { after, afterEach, before, describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { openSession } from "cc-session-io";
+import { createSession, getSessionPath, openSession } from "cc-session-io";
 import activate, { __test } from "../src/index.js";
 import { parseAccounts } from "../src/accounts.js";
 import { globalConfigPath, loadAccountsConfig, misplacedAccountsKeys } from "../src/config.js";
@@ -78,9 +78,22 @@ async function turn(bridge, sessionId, messages) {
 	let captured;
 	__test.setQuery(({ options }) => {
 		captured = options;
+		const id = options.sessionId ?? options.resume;
+		const path = getSessionPath(id, options.cwd, options.env?.CLAUDE_CONFIG_DIR);
 		const gen = (async function* () {
-			yield { type: "system", subtype: "init", session_id: options.resume ?? "cc-fresh" };
-			yield { type: "result", subtype: "success", is_error: false, result: "ok" };
+			yield { type: "system", subtype: "init", session_id: id };
+			// Append a real assistant record so the bridge's recording has a
+			// completed SDK message to anchor its state commit on.
+			const builder = createSession({ projectPath: options.cwd, sessionId: id });
+			builder.addAssistantMessage([{ type: "text", text: "ok" }]);
+			const record = builder.records.at(-1);
+			const prior = existsSync(path)
+				? readFileSync(path, "utf8").trim().split("\n").map(JSON.parse).filter((r) => r.uuid)
+				: [];
+			const value = { ...record, parentUuid: prior.at(-1)?.uuid ?? null };
+			appendFileSync(path, JSON.stringify(value) + "\n");
+			yield { type: "assistant", parent_tool_use_id: null, uuid: value.uuid, message: value.message };
+			yield { type: "result", subtype: "success", is_error: false, result: "ok", session_id: id };
 		})();
 		gen.interrupt = async () => {};
 		gen.close = () => {};
@@ -88,7 +101,7 @@ async function turn(bridge, sessionId, messages) {
 	});
 	await bridge.providerConfig.streamSimple(bridge.providerConfig.models[0], { messages, tools: [] }, { sessionId }).result();
 	// Let the completion handler's state write land before asserting on it.
-	await new Promise((resolve) => setTimeout(resolve, 10));
+	await new Promise((resolve) => setTimeout(resolve, 30));
 	return captured;
 }
 
@@ -160,8 +173,8 @@ describe("account routing", () => {
 		const personalState = __test.getSharedSession("s-personal");
 		assert.equal(workState.claudeDir, workDir);
 		assert.equal(personalState.claudeDir, personalDir);
-		assert.ok(openSession({ sessionId: workState.sessionId, projectPath: workCwd, claudeDir: workDir }).records.length > 0);
-		assert.ok(openSession({ sessionId: personalState.sessionId, projectPath: personalCwd, claudeDir: personalDir }).records.length > 0);
+		assert.ok(openSession({ sessionId: workState.ccSessionId, projectPath: workCwd, claudeDir: workDir }).records.length > 0);
+		assert.ok(openSession({ sessionId: personalState.ccSessionId, projectPath: personalCwd, claudeDir: personalDir }).records.length > 0);
 	});
 
 	it("drops inherited credentials on a routed account, keeping them on the launch login", async () => {
@@ -191,8 +204,8 @@ describe("account routing", () => {
 		const query = await turn(bridge, "s-launch", transcript());
 		assert.equal(query.env.CLAUDE_CONFIG_DIR, LAUNCH_DIR);
 		const state = __test.getSharedSession("s-launch");
-		assert.equal(state.claudeDir, null, "no routing means no account recorded");
-		assert.ok(openSession({ sessionId: state.sessionId, projectPath: launchCwd, claudeDir: LAUNCH_DIR }).records.length > 0);
+		assert.equal(state.claudeDir ?? null, null, "no routing means no account recorded");
+		assert.ok(openSession({ sessionId: state.ccSessionId, projectPath: launchCwd, claudeDir: LAUNCH_DIR }).records.length > 0);
 	});
 
 	it("rotates to a fresh session when a session moves to another account", async () => {
@@ -210,11 +223,11 @@ describe("account routing", () => {
 
 		assert.equal(query.env.CLAUDE_CONFIG_DIR, personalDir);
 		assert.equal(after.claudeDir, personalDir);
-		assert.notEqual(after.sessionId, before.sessionId, "another account's session file cannot be resumed, so the id must rotate");
+		assert.notEqual(after.ccSessionId, before.ccSessionId, "another account's session file cannot be resumed, so the id must rotate");
 		// The session it left behind stays readable: the account it belonged to was
 		// not this query's to delete.
-		assert.ok(openSession({ sessionId: before.sessionId, projectPath: workCwd, claudeDir: workDir }).records.length > 0, "the previous account's session file must survive the switch");
-		assert.ok(openSession({ sessionId: after.sessionId, projectPath: personalCwd, claudeDir: personalDir }).records.length > 0);
+		assert.ok(openSession({ sessionId: before.ccSessionId, projectPath: workCwd, claudeDir: workDir }).records.length > 0, "the previous account's session file must survive the switch");
+		assert.ok(openSession({ sessionId: after.ccSessionId, projectPath: personalCwd, claudeDir: personalDir }).records.length > 0);
 	});
 
 	it("reports a broken routing table instead of failing activation", () => {

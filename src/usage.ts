@@ -2,7 +2,8 @@
 // Logging-free like convert.ts — it returns what it derived and index.ts logs it.
 // Extracted from index.ts so tests can reach it without activating the extension.
 
-import { calculateCost, type Api, type AssistantMessage, type Model } from "@earendil-works/pi-ai";
+import type { Api, AssistantMessage, Model } from "@earendil-works/pi-ai";
+import { calculateCost } from "./pi-host.js";
 
 /**
  * The usage counters Claude Code reports, mirroring `Usage` / `MessageDeltaUsage` in
@@ -22,7 +23,7 @@ export type SdkUsage = {
 };
 
 /** What updateUsage derived but does not store on the message, for the debug line in index.ts. */
-export type UsageReport = {
+type UsageReport = {
 	/** Cache-read share of the prompt, rounded to a whole percentage; 0 when the prompt is empty. */
 	cachePct: number;
 	/** Thinking tokens carried by THIS frame, absent when it carried none. Distinct from
